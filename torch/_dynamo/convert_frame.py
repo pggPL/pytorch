@@ -981,7 +981,30 @@ def trace_frame(
         check_inst_exn_tab_entries_valid(instructions)
         instructions[:] = remove_pointless_jumps(remove_dead_code(instructions))
     except Exception as e:
-        e._torch_dynamo_tracer_output = DynamoTracerOutput(tracer, error=True)  # type: ignore[attr-defined]
+        entry = (
+            tracer.current_instruction.exn_tab_entry
+            if sys.version_info >= (3, 11)
+            else None
+        )
+        guarded_fallback = (
+            isinstance(e, Unsupported)
+            and e.skip_frame
+            and not one_graph
+            and not export
+            and package is None
+            and not tracer.error_on_graph_break
+            and not tracer.is_tracing_resume_prologue
+            and (distributed_state is None or distributed_state.all_states is not None)
+            and entry is not None
+            and (
+                not tracer.block_stack
+                or entry.target is not tracer.block_stack[-1].target
+            )
+        )
+        # pyrefly: ignore [missing-attribute]
+        e._torch_dynamo_tracer_output = DynamoTracerOutput(
+            tracer, error=not guarded_fallback
+        )  # type: ignore[attr-defined]
         raise
     return tracer_output
 
@@ -1001,6 +1024,7 @@ class DynamoOutput:
     bytecode: types.CodeType
     pycode: list[list[str] | None]
     last_attempt_start_time: float | None
+    is_guarded_eager_fallback: bool = False
 
     def build_guards(
         self,
@@ -1675,6 +1699,21 @@ def compile_frame(  # type: ignore[return]
                     "worth the performance gain.",
                     hints=[],
                 )
+        except Unsupported as e:
+            tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+            if tracer_output is None or tracer_output.output_graph is None:
+                raise
+            # A break in a protected region cannot be resumed safely. Cache the
+            # original code under the traced guards instead of skipping every
+            # future invocation of this code object, including other branches.
+            log.debug("Caching guarded eager fallback for %s: %s", code.co_name, e)
+            return DynamoOutput(
+                tracer_output=tracer_output,
+                bytecode=code.replace(),
+                pycode=[],
+                last_attempt_start_time=last_attempt_start_time,
+                is_guarded_eager_fallback=True,
+            )
         except exc.SkipFrame as e:
             if not isinstance(e, exc.TensorifyScalarRestartAnalysis):
                 TensorifyState.clear()
@@ -1961,12 +2000,27 @@ def _compile(
                 torch_function_mode_stack_state_mgr.temp_restore_stack()
             )
         with dynamo_timed("build_guards", log_pt2_compile_event=True), build_guards_ctx:
-            check_fn = dynamo_output.build_guards(
-                code,
-                hooks=hooks,
-                save=output.package is not None,
-                cache_entries=cache_entries,
-            )
+            try:
+                check_fn = dynamo_output.build_guards(
+                    code,
+                    hooks=hooks,
+                    save=output.package is not None,
+                    cache_entries=cache_entries,
+                )
+            except (ConstraintViolationError, AssertionError) as e:
+                if not dynamo_output.is_guarded_eager_fallback or (
+                    isinstance(e, AssertionError)
+                    and "Guard failed on the same frame it was created" not in str(e)
+                ):
+                    raise
+                tracer_output._cleanup_output_graph()
+                return (
+                    ConvertFrameReturn(
+                        apply_to_code=False,
+                        skip_reason="Could not guard eager fallback",
+                    ),
+                    tracer_output,
+                )
 
         # bypass_package sets output.package to None when this compile cannot be
         # packaged (the local `package` still holds the object). Skip the whole
