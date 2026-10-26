@@ -35,7 +35,9 @@ class GuardedEagerFallbackTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=counter, dynamic=dynamic)
         x = torch.randn(4)
         trace_frame = torch._dynamo.convert_frame.trace_frame
-        with patch("torch._dynamo.convert_frame.trace_frame", wraps=trace_frame) as trace:
+        with patch(
+            "torch._dynamo.convert_frame.trace_frame", wraps=trace_frame
+        ) as trace:
             for skip in (skip_first, not skip_first):
                 events = []
                 self.assertEqual(compiled(x, skip, events), x.sin().cos())
@@ -76,6 +78,81 @@ class GuardedEagerFallbackTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x), fn(x))
         self.assertEqual(counter.op_count, 1)
 
+    def test_shape_dependent_break_preserves_other_shapes(self):
+        def fn(x):
+            try:
+                if x.shape[0] == 4:
+                    torch._dynamo.graph_break()
+                return x.sin()
+            finally:
+                pass
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        for size in (4, 4, 8, 12):
+            x = torch.randn(size)
+            self.assertEqual(compiled(x), x.sin())
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_mark_dynamic_guard_failure_falls_back_without_skipping_code(self):
+        def fn(x, events):
+            try:
+                if x.shape[0] == 4:
+                    torch._dynamo.graph_break()
+                return x.sin()
+            finally:
+                events.append("end")
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        for size in (4, 4, 8, 12):
+            x = torch.randn(size)
+            torch._dynamo.mark_dynamic(x, 0)
+            events = []
+            self.assertEqual(compiled(x, events), x.sin())
+            self.assertEqual(events, ["end"])
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_pending_compiler_collective_keeps_eager_fallback(self):
+        def fn(x, events):
+            try:
+                torch._dynamo.graph_break()
+                return x.sin()
+            finally:
+                events.append("end")
+
+        with patch("torch._dynamo.convert_frame.get_compile_pg", return_value=object()):
+            compiled = torch.compile(fn, backend="eager")
+            for _ in range(2):
+                x = torch.randn(4)
+                events = []
+                self.assertEqual(compiled(x, events), x.sin())
+                self.assertEqual(events, ["end"])
+
+    def test_failed_fallback_guards_release_globals(self):
+        def fn(x, skip):
+            try:
+                if skip:
+                    torch._dynamo.graph_break()
+                return x.sin()
+            finally:
+                pass
+
+        prefix = "__builtins_dict___"
+        before = {name for name in fn.__globals__ if name.startswith(prefix)}
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.randn(4)
+        error = AssertionError("Guard failed on the same frame it was created")
+        with patch.object(
+            torch._dynamo.convert_frame.DynamoOutput, "build_guards", side_effect=error
+        ):
+            self.assertEqual(compiled(x, True), x.sin())
+        after = {name for name in fn.__globals__ if name.startswith(prefix)}
+        self.assertEqual(after, before)
+        self.assertEqual(compiled(x, False), x.sin())
+        self.assertEqual(counter.frame_count, 1)
+
     @parametrize("when", ["before", "at", "after"])
     def test_exception_runs_nested_finally_with_current_locals(self, when):
         @torch.compiler.disable
@@ -107,7 +184,9 @@ class GuardedEagerFallbackTests(torch._dynamo.test_case.TestCase):
             events = []
             with self.assertRaisesRegex(ValueError, "eager failure"):
                 compiled(x, events)
-            self.assertEqual(events, [("inner", expected_value), ("outer", expected_value)])
+            self.assertEqual(
+                events, [("inner", expected_value), ("outer", expected_value)]
+            )
 
     @parametrize("finish", ["normal", "return", "raise"])
     def test_finally_control_flow(self, finish):
@@ -122,7 +201,7 @@ class GuardedEagerFallbackTests(torch._dynamo.test_case.TestCase):
             finally:
                 events.append("end")
                 if finish == "return":
-                    return x.cos()
+                    return x.cos()  # noqa: B012
                 if finish == "raise":
                     raise RuntimeError("cleanup failure")
 
@@ -172,7 +251,7 @@ class GuardedEagerFallbackTests(torch._dynamo.test_case.TestCase):
 
         compiled = torch.compile(fn, backend="eager", fullgraph=strict == "fullgraph")
         with torch._dynamo.error_on_graph_break(strict == "error_on_graph_break"):
-            with self.assertRaises(Unsupported):
+            with self.assertRaisesRegex(Unsupported, "graph_break"):
                 compiled(torch.randn(4))
 
     def test_reset_releases_fallback_globals(self):
